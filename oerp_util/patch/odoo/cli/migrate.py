@@ -1,5 +1,6 @@
 import argparse
 import importlib.util
+import json
 import logging
 import os
 import shutil
@@ -7,7 +8,7 @@ import subprocess
 import time
 
 import odoo
-from odoo.modules.module import get_manifest, get_modules, initialize_sys_path
+from odoo.modules.module import get_manifest, get_module_path, get_modules, initialize_sys_path
 from odoo.tools.config import config
 
 from . import Command
@@ -28,6 +29,12 @@ UPGRADED_SUFFIX = '_odoo_upgraded'
 #: odoo restore --neutralize removes database.enterprise_code and keeps it here
 KEPT_CONTRACT = 'oerp.upgrade.enterprise_code'
 REPLACED_SUFFIX = '_odoo_replaced'
+#: copy of the source that takes the prepare scripts, only this copy is dumped
+PREPARED_SUFFIX = '_odoo_prepare'
+#: <module>/premigrations/<target version>/*.sql, see get_prepare_scripts
+PREPARE_DIR = 'premigrations'
+#: views that were active before the upgrade by Odoo, kept in the work directory
+ACTIVE_VIEWS_FILE = 'active-views.json'
 
 
 class MigrationError(Exception):
@@ -89,6 +96,24 @@ def read_database_state(cr):
         'imported': imported_modules(cr),
         'marker': marker[0] if marker else None,
     }
+
+
+def get_prepare_scripts(modules, target_version):
+    """ SQL files the modules of the new version ship for the old database:
+    ``<module>/premigrations/<target version>/*.sql``, in the order of module
+    and file name. They run right before the database is dumped for Odoo, the
+    only moment to save what the upgrade by Odoo drops, e.g. the column of a
+    field that is gone in the new version. Plain SQL, as the registry of the
+    old version is not available here. """
+    scripts = []
+    for module in sorted(modules):
+        path = get_module_path(module, display_warning=False)
+        folder = path and os.path.join(path, PREPARE_DIR, target_version)
+        if not folder or not os.path.isdir(folder):
+            continue
+        scripts += [(module, os.path.join(folder, name))
+                    for name in sorted(os.listdir(folder)) if name.endswith('.sql')]
+    return scripts
 
 
 def get_upgrade_workdir(database):
@@ -472,6 +497,111 @@ class Migrate(CommandMixin, Command, DatabaseMixin):
             f'DROP DATABASE "{replaced}" WITH (FORCE)',
         )
 
+    def save_active_views(self, database, workdir):
+        """ Odoo disables the views of modules it does not know when they do not
+        fit the new version, and the update of the module does not enable them
+        again. Remember what was active, see enable_views. """
+        con = self.connect_database(database=database)
+        try:
+            with con.cursor() as cr:
+                cr.execute("""SELECT d.module, d.name FROM ir_ui_view v
+                                JOIN ir_model_data d ON d.model = 'ir.ui.view' AND d.res_id = v.id
+                               WHERE v.active ORDER BY 1, 2""")
+                views = cr.fetchall()
+        finally:
+            con.close()
+        os.makedirs(workdir, exist_ok=True)
+        with open(os.path.join(workdir, ACTIVE_VIEWS_FILE), 'w', encoding='utf-8') as f:
+            json.dump(views, f)
+
+    def load_active_views(self, workdir):
+        """ read what save_active_views kept, before the work directory is cleared """
+        path = os.path.join(workdir, ACTIVE_VIEWS_FILE)
+        self.active_views_before = set()
+        if os.path.exists(path):
+            with open(path, encoding='utf-8') as f:
+                self.active_views_before = {tuple(view) for view in json.load(f)}
+
+    def enable_views(self, database):
+        """ enable the views Odoo disabled, if they were active before and belong
+        to a module Odoo does not know. Called after the update of these modules:
+        by then the views have the arch of the new version, and the views the new
+        version does not ship anymore are deleted. Enabled earlier, such a view
+        with its old arch breaks the views of the modules loaded after it. The
+        final update validates them. """
+        before = getattr(self, 'active_views_before', None)
+        if not before:
+            return
+        con = self.connect_database(database=database)
+        try:
+            with con.cursor() as cr:
+                cr.execute("""SELECT v.id, d.module, d.name FROM ir_ui_view v
+                                JOIN ir_model_data d ON d.model = 'ir.ui.view' AND d.res_id = v.id
+                                JOIN ir_module_module m ON m.name = d.module
+                               WHERE NOT v.active AND m.state IN %s
+                               ORDER BY 2, 3""", [INSTALLED_STATES])
+                views = [(view_id, module, name) for view_id, module, name in cr.fetchall()
+                         if (module, name) in before and module in self.modules_not_by_odoo]
+                if views:
+                    cr.execute("UPDATE ir_ui_view SET active = TRUE WHERE id IN %s",
+                               [tuple(view[0] for view in views)])
+                    _logger.info("Enabled %s view(s) the upgrade by Odoo disabled: %s", len(views),
+                                 ', '.join(f"{module}.{name}" for _id, module, name in views))
+            con.commit()
+        finally:
+            con.close()
+
+    def reset_module_states(self, database):
+        """ Odoo returns the modules it does not know in state 'to upgrade'. The
+        update of base only walks the installed modules to find new dependencies
+        (button_upgrade), so these modules would be skipped when their new version
+        depends on a module that is not installed yet. """
+        con = self.connect_database(database=database)
+        try:
+            with con.cursor() as cr:
+                cr.execute("UPDATE ir_module_module SET state = 'installed' "
+                           "WHERE state = 'to upgrade' RETURNING name")
+                modules = sorted(row[0] for row in cr.fetchall())
+            con.commit()
+        finally:
+            con.close()
+        self.modules_not_by_odoo = set(modules)
+        if modules:
+            _logger.info("Not upgraded by Odoo, updated by the next step: %s", ', '.join(modules))
+
+    def prepare_dump(self, source_db, target_db, workdir):
+        """ run the prepare scripts of the modules and return the database to dump.
+        In place the database itself takes them (the backup has to exist), otherwise
+        a copy of the source does, so the source stays unchanged. """
+        self.save_active_views(source_db, workdir)
+        con = self.connect_database(database=source_db)
+        try:
+            with con.cursor() as cr:
+                modules = read_database_state(cr)['modules']
+        finally:
+            con.close()
+        scripts = get_prepare_scripts(modules, odoo.release.major_version)
+        if not scripts:
+            return source_db
+        dump_db = source_db
+        if not self.params.in_place:
+            dump_db = target_db + PREPARED_SUFFIX
+            _logger.info("Copy database %s to %s for the prepare scripts", source_db, dump_db)
+            self.execute_admin(f'DROP DATABASE IF EXISTS "{dump_db}" WITH (FORCE)',
+                               f'CREATE DATABASE "{dump_db}" WITH TEMPLATE "{source_db}"')
+        con = self.connect_database(database=dump_db)
+        try:
+            with con.cursor() as cr:
+                for module, script in scripts:
+                    _logger.info("Prepare %s for the upgrade by Odoo: %s/%s", dump_db, module,
+                                 os.path.relpath(script, get_module_path(module)))
+                    with open(script, encoding='utf-8') as f:
+                        cr.execute(f.read())
+            con.commit()
+        finally:
+            con.close()
+        return dump_db
+
     def upgrade_by_odoo(self, source_db, target_db, source_version):
         """ upgrade on upgrade.odoo.com, restore the result as target_db.
         Returns False if Odoo refused the request and auto falls back to our scripts """
@@ -490,12 +620,19 @@ class Migrate(CommandMixin, Command, DatabaseMixin):
                     _logger.warning("Odoo refused the upgrade request, migrating with our "
                                     "scripts instead: %s", e)
                     return False
-                self.dump_database(source_db, client.upload_path)
+                dump_db = self.prepare_dump(source_db, target_db, client.workdir)
+                try:
+                    self.dump_database(dump_db, client.upload_path)
+                finally:
+                    if dump_db != source_db:
+                        self.execute_admin(f'DROP DATABASE IF EXISTS "{dump_db}" WITH (FORCE)')
                 client.upload()
             if state != 'done':
                 client.wait()
             dump, filestore = client.download()
             self.restore_upgraded(restore_db, dump)
+            self.load_active_views(client.workdir)
+            self.reset_module_states(restore_db)
             self.merge_filestore(source_db, target_db, filestore)
             self.write_marker(restore_db, 'running', f"{source_version} -> {target} restored "
                               f"from upgrade.odoo.com ({self.upgrade['aim']})")
@@ -527,15 +664,18 @@ class Migrate(CommandMixin, Command, DatabaseMixin):
         finally:
             con.close()
 
-    def cleanup(self, database, uninstall=None):
-        """ the fixes of odoo cleanup: unavailable modules, views, assets """
+    def cleanup(self, database, uninstall=None, only_raw=False):
+        """ the fixes of odoo cleanup: unavailable modules, views, assets.
+        only_raw: just the fixes in SQL that need no registry (invalid views and
+        assets), as odoo cleanup --only-raw """
         cleanup = CleanUp()
         cleanup.params = argparse.Namespace(
             fix=True, no_drop=self.params.no_drop, uninstall=uninstall or None, only_raw=False,
             debug=self.params.debug, exit_error=True, database=database)
         cleanup.addons_paths = cleanup.get_addons_paths()
         cleanup.call_with_cr(cleanup.pre_cleanup)
-        cleanup.setup_env(database)
+        if not only_raw:
+            cleanup.setup_env(database)
 
     def report(self, collector, steps):
         """ log what each step left behind, the final update has to be clean """
@@ -548,7 +688,12 @@ class Migrate(CommandMixin, Command, DatabaseMixin):
             _logger.warning("Left after %s: %s", final, message)
 
     def migrate(self, database, source_version, skipped=None, via_odoo=False):
-        """ the steps here; after an upgrade by Odoo only cleanup and update """
+        """ the steps here. After an upgrade by Odoo the first step is the update
+        of the modules Odoo does not know, without our scripts for the core. It has
+        to be a full update: Odoo leaves these modules in state 'to upgrade', and
+        loading the registry for the cleanup would update only them, without base.
+        That fails on the NOT NULL column of a module loaded later, as
+        ir_ui_view.visibility of website. """
         target = odoo.release.major_version
         via = f" via upgrade.odoo.com ({self.upgrade['aim']})" if via_odoo else ""
         info = f"{source_version} -> {target}{via}, started {time.strftime('%Y-%m-%d %H:%M:%S')}"
@@ -572,18 +717,19 @@ class Migrate(CommandMixin, Command, DatabaseMixin):
         collector = LogCollector()
         logging.getLogger().addHandler(collector)
         steps = ['migrate'] if self.params.no_cleanup else ['migrate', 'cleanup', 'update']
-        if via_odoo:
-            steps.remove('migrate')
-        if not steps:
-            self.write_marker(database, 'done', f"{info}, without cleanup and update")
-            return
         started = time.time()
         try:
             _logger.info("Migrate %s: %s", database, info)
             for step in steps:
                 collector.step = step
                 if step == 'migrate':
+                    if via_odoo:
+                        # views of the old version the new one does not ship anymore
+                        # stay active until the end of the update and break it
+                        self.cleanup(database, only_raw=True)
                     update_database(database, modules=['base'])
+                    if via_odoo:
+                        self.enable_views(database)
                 elif step == 'cleanup':
                     # the missing modules are found by the cleanup itself
                     dependents = [m for m in skipped or () if get_manifest(m)]

@@ -83,8 +83,10 @@ logs the source, the request type and the reason and sends nothing.
 With `odoo` a dump of the database goes to Odoo (`pg_dump`, rsync over ssh),
 the upgraded database comes back as `-d` (in place: restored next to it as
 `<db>_odoo_upgraded`, then renamed), the files Odoo created are merged into the
-filestore. Then our steps `cleanup` and `update` run as usual, for the
-migrations of our own modules and the Studio views. `addons-oerp/upgrade/<version>`
+filestore. Then our steps run, for the migrations of our own modules and the
+Studio views: the raw fixes of the cleanup and a full update instead of the
+step `migrate`, then `cleanup` and `update` as usual (see "After an upgrade by
+Odoo" below). `addons-oerp/upgrade/<version>`
 stays off the upgrade path then, otherwise it would migrate a second time;
 upgrade-util and `--extra-upgrade-path` stay on it.
 
@@ -102,6 +104,37 @@ update job from `odooinit.upgrade.source`, `.aim` and `.extraPath`.
 Afterwards check the log, the exit code alone does not show the warnings. Each
 step reports its numbers (`Step cleanup: 0 error(s), 12 warning(s)`) and every
 warning left after the final update is listed as `Left after update: ...`.
+
+## After an upgrade by Odoo
+
+Odoo upgrades its own modules only. What it does to a database with our
+modules, and what `odoo migrate` does about it (#14762, Cosin 19.0 → 20.0):
+
+- **Columns of fields that are gone are dropped**, also on models our modules
+  extend (`email_cc` of `mail.thread.cc`), and nothing is moved. A module of
+  the new version can ship SQL for the old database:
+  `<module>/premigrations/<target version>/*.sql`, e.g.
+  `woa_cosin_base/premigrations/20.0/10-email-cc-handover.sql`. The files of
+  all installed modules run in the order of module and file name right before
+  the dump. Without `--in-place` they run on a copy (`<target>_odoo_prepare`,
+  dropped after the dump), the source stays unchanged; in place the database
+  itself takes them. Plain SQL only, the registry of the old version is not
+  available. Save into a column Odoo does not know, e.g. the one of a field of
+  the new version of the module, and read it in a `migrations/` script.
+- **Views of our modules that do not fit the new version are disabled** and the
+  update of the module does not enable them again (`active` is not part of the
+  data files). The views that were active before the dump are kept in the work
+  directory; after the first update those of our modules are enabled again
+  (`Enabled n view(s) the upgrade by Odoo disabled: ...`). Not before it: a view
+  the new version does not ship anymore would break the modules loaded after it.
+- **Our modules come back in state `to upgrade`.** Loading the registry would
+  update only them, without base, which fails on the NOT NULL column of a
+  module loaded later (`ir_ui_view.visibility` of website). And the update of
+  base does not look for new dependencies of modules in that state. The states
+  are reset to `installed` and the first step is a full update.
+- **Views the new version does not ship anymore stay active** with their old
+  arch until the end of an update and break it. The raw fixes of the cleanup
+  (`odoo cleanup --only-raw`) remove the invalid views before the first update.
 
 ## Layout of `<target version>/`
 
@@ -132,7 +165,9 @@ Update upgrade-util:
 
 ## Steps of `odoo migrate`
 
-1. `migrate` – `odoo update` of base with the upgrade path above
+1. `migrate` – `odoo update` of base with the upgrade path above; after an
+   upgrade by Odoo without our scripts for the core, with the raw fixes of the
+   cleanup before it
 2. `cleanup` – the fixes of `odoo cleanup --fix`: unavailable modules are
    uninstalled, invalid views and assets removed
 3. `update` – a regular `odoo update` on the cleaned database
