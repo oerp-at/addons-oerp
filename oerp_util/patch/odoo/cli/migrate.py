@@ -189,19 +189,31 @@ def split_unavailable(state, handled=()):
 def migration_needed(cr):
     """ source major version if the database has to be migrated, else None
 
-    Raises MigrationError for databases this code base cannot migrate.
+    Raises MigrationError for databases of a newer version. An older version
+    than the previous one is checked by check_version_jump once the upgrade
+    source is known: only upgrade.odoo.com skips versions.
     """
     state = read_database_state(cr)
     source = major_version(state['base_version'])
     target = odoo.release.major_version
     if not source or source == target:
         return None
-    if source == previous_major_version(target):
-        return source
+    if float(source) > float(target):
+        raise MigrationError(f"Database is on {source}, this code base is {target}")
+    return source
+
+
+def check_version_jump(source, upgrade_source):
+    """ our scripts migrate one major version, upgrade.odoo.com several at once
+    (e.g. 17.0 -> 20.0) """
+    target = odoo.release.major_version
+    if source == previous_major_version(target) or upgrade_source == 'odoo':
+        return
     raise MigrationError(
-        f"Database is on {source}, this code base is {target}: only a migration from "
-        f"{previous_major_version(target)} is possible. Migrate step by step with the "
-        f"image of each version in between.")
+        f"Database is on {source}, this code base is {target}: our scripts only migrate "
+        f"from {previous_major_version(target)}. Use upgrade.odoo.com (Enterprise with "
+        f"subscription code) or migrate step by step with the image of each version in "
+        f"between.")
 
 
 def set_marker(cr, state, info=None):
@@ -353,6 +365,7 @@ class Migrate(CommandMixin, Command, DatabaseMixin):
 
         self.upgrade = choose_upgrade(facts, self.params.upgrade_source, self.params.upgrade_aim)
         via_odoo = self.upgrade['source'] == 'odoo'
+        check_version_jump(source, self.upgrade['source'])
         (_logger.warning if self.upgrade.get('warning') else _logger.info)(
             "Upgrade source %s: %s", self.upgrade['source'], self.upgrade['reason'])
         if via_odoo:
@@ -617,6 +630,7 @@ class Migrate(CommandMixin, Command, DatabaseMixin):
                 except OdooUpgradeError as e:
                     if self.upgrade['requested'] != 'auto':
                         raise
+                    check_version_jump(source_version, 'oerp')
                     _logger.warning("Odoo refused the upgrade request, migrating with our "
                                     "scripts instead: %s", e)
                     return False

@@ -11,8 +11,9 @@ these directories on Odoo's `--upgrade-path`:
 
 Our own modules keep their scripts in `<module>/migrations/<version>/`.
 
-Only one major version per run: a 19.0 database can be migrated with the 20.0
-code base, an 18.0 database first needs the 19.0 one.
+Our scripts migrate one major version per run: a 19.0 database can be migrated
+with the 20.0 code base, an 18.0 database first needs the 19.0 one. The upgrade
+by Odoo (see below) skips versions, e.g. 17.0 -> 20.0 in one run (#14908).
 
 ## Usage
 
