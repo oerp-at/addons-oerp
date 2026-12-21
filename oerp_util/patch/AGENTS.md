@@ -97,6 +97,10 @@ und Grund und schickt nichts weg.
 - `--upgrade-aim auto|test|production`: `auto` = neutralisierte DB → `test`, sonst `production`
 - ⚠️ Mit `odoo` geht ein Dump der Kundendatenbank an Odoo. Eine nicht neutralisierte lokale
   Kopie gilt als `production`. Vor einem echten Lauf Martin fragen.
+- Odoo verwirft Spalten entfallener Felder, auch an unseren Modellen (`email_cc`). Sichern:
+  `<modul>/premigrations/<zielversion>/*.sql` im Modul der neuen Version, läuft direkt vor
+  dem Dump (ohne `--in-place` auf einer Kopie). Details: `addons-oerp/upgrade/README.md`,
+  „After an upgrade by Odoo“.
 - Lokale Tests des Odoo-Wegs ohne Odoo: Upgrade-API nachbauen (`UPGRADE_SERVER_NAME`) und
   `OdooUpgrade.transfer` ersetzen, so am 20.10. gemacht (#13862).
 
