@@ -18,21 +18,21 @@
               <button type="object"
                       class="oe_stat_button"
                       id="stage_button"
-                      icon="fa-tasks"
+                      icon="checklist"
                       name="action_stage">
                       <field name="total_stages" widget="statinfo" string="Stages"/>
               </button>
               <button type="object"
                       class="oe_stat_button"
                       id="log_button"
-                      icon="fa-bars"
+                      icon="list_alt"
                       name="action_log">
                       <field name="total_logs" widget="statinfo" string="Logs"/>
               </button>
               <button type="object"
                       class="oe_stat_button"
                       id="warning_button"
-                      icon="fa-exclamation-triangle"
+                      icon="warning"
                       name="action_warning"
                       invisible="not total_warnings">
                       <field name="total_warnings" widget="statinfo" string="Warnings"/>
@@ -40,7 +40,7 @@
               <button type="object"
                       class="oe_stat_button"
                       id="error_button"
-                      icon="fa-exclamation-circle"
+                      icon="error"
                       name="action_error"
                       invisible="not total_errors">
                       <field name="total_errors" widget="statinfo" string="Errors"/>
@@ -48,8 +48,9 @@
               <button type="object"
                       class="oe_inline"
                       id="stage_button"
-                      icon="fa-refresh"
-                      name="action_refresh">
+                      icon="refresh"
+                      name="action_refresh"
+                      string="Refresh">
               </button>
             </div>
             <group name="task_specific">

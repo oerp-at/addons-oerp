@@ -610,3 +610,8 @@ msgstr ""
 #: code:addons/automation/models/automation.py:0
 msgid "Unexpected error, see logs"
 msgstr "Unerwarteter Fehler, siehe Protokoll"
+
+#. module: automation
+#: model_terms:ir.ui.view,arch_db:automation.form_automation_task
+msgid "Refresh"
+msgstr "Aktualisieren"
